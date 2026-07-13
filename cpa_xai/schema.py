@@ -101,8 +101,10 @@ def build_cpa_xai_auth(
 
     try:
         exp_s, exp_in, sub_jwt = expired_from_access_token(access_token)
+        _at_pl = jwt_payload(access_token)
+        _team_id = str(_at_pl.get("team_id") or "").strip()
     except Exception:
-        exp_s, exp_in, sub_jwt = "", 21600, ""
+        exp_s, exp_in, sub_jwt, _team_id = "", 21600, "", ""
 
     if not expired:
         expired = exp_s
@@ -137,6 +139,8 @@ def build_cpa_xai_auth(
         "disabled": bool(disabled),
         "headers": dict(headers or DEFAULT_CLIENT_HEADERS),
     }
+    if _team_id and _team_id not in payload:
+        payload["team_id"] = _team_id
     if id_token:
         payload["id_token"] = id_token.strip()
     if extra:
