@@ -3,6 +3,8 @@ import re
 import json
 import glob
 import secrets
+import hmac
+import hashlib
 import subprocess
 from datetime import datetime, date
 
@@ -34,8 +36,6 @@ if not ADMIN_PASS:
         with open(_ap, "w") as f:
             f.write(ADMIN_PASS)
         os.chmod(_ap, 0o600)
-
-SESSIONS = set()
 
 app = FastAPI()
 
@@ -130,9 +130,15 @@ def count_files(d, ext=".json"):
     return len([x for x in glob.glob(os.path.join(d, "*" + ext))])
 
 
+def _make_sid():
+    # 无状态会话：cookie 值由 admin 密码经 HMAC 派生，任意 worker 都能本地校验，
+    # 不再依赖进程内存中的 SESSIONS 集合（--workers N 时登录与后续请求可能落到不同 worker）。
+    return hmac.new(b"grok_mgr_session", ADMIN_PASS.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def require_auth(request: Request):
     tok = request.cookies.get("sid")
-    if not tok or tok not in SESSIONS:
+    if not tok or not secrets.compare_digest(tok, _make_sid()):
         raise HTTPException(401, "unauthorized")
     return True
 
@@ -160,17 +166,12 @@ def me(request: Request):
 def login(req: LoginReq, response: Response):
     if not secrets.compare_digest(req.password, ADMIN_PASS):
         raise HTTPException(401, "unauthorized")
-    tok = secrets.token_hex(24)
-    SESSIONS.add(tok)
-    response.set_cookie("sid", tok, httponly=True, samesite="lax", path="/")
+    response.set_cookie("sid", _make_sid(), httponly=True, samesite="lax", path="/")
     return {"ok": True}
 
 
 @app.post("/api/logout")
 def logout(request: Request, response: Response):
-    tok = request.cookies.get("sid")
-    if tok:
-        SESSIONS.discard(tok)
     response.delete_cookie("sid")
     return {"ok": True}
 
@@ -302,16 +303,47 @@ def register(request: Request, req: RegisterReq):
     require_auth(request)
     if is_running():
         raise HTTPException(409, "already running")
+    log_path = os.path.join(LOGS, "register_%s.log" % date.today().strftime("%Y%m%d"))
     env = dict(os.environ)
     env["PATH"] = "/root/.local/bin:" + env.get("PATH", "")
     env["DISPLAY"] = ":99"
-    subprocess.Popen(
+    # 把子进程输出重定向到当日运行日志（与 register_daily.sh 一致），
+    # 供前端“运行日志”页实时跟随查看；否则日志会被丢进 DEVNULL 而看不到任何输出。
+    lf = open(log_path, "ab")
+    lf.write(
+        ("\n[%s] === 手动启动注册 EXTRA=%s THREADS=%s ===\n"
+         % (datetime.now().strftime("%F %T"), req.extra, req.threads)).encode("utf-8")
+    )
+    lf.flush()
+    proc = subprocess.Popen(
         ["uv", "run", "python", "-u", "register_cli.py", "--extra", str(req.extra), "--threads", str(req.threads)],
         cwd=ROOT,
         env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=lf,
+        stderr=subprocess.STDOUT,
     )
+    try:
+        lf.close()
+    except Exception:
+        pass
+    # 记录起始状态，供总览“最近运行”展示
+    try:
+        with open(LAST, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "start": datetime.now().strftime("%F %T"),
+                    "end": "",
+                    "exit": None,
+                    "extra": req.extra,
+                    "threads": req.threads,
+                    "stats": "注册进行中…",
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+    except Exception:
+        pass
     return {"task": "started", "extra": req.extra, "threads": req.threads}
 
 
