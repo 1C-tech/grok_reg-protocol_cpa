@@ -76,7 +76,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
           </div>
         </div>
         <div className="content">
-          {view === 'dashboard' && <Dashboard onExpired={handleExpired} />}
+          {view === 'dashboard' && <Dashboard onExpired={handleExpired} onGotoLogs={() => setView('logs')} />}
           {view === 'accounts' && <Accounts onExpired={handleExpired} />}
           {view === 'cpa' && <Cpa onExpired={handleExpired} />}
           {view === 'config' && <Config onExpired={handleExpired} />}

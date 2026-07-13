@@ -13,7 +13,7 @@ import {
   CheckCircle2,
 } from 'lucide-react'
 
-export default function Dashboard({ onExpired }: { onExpired: () => void }) {
+export default function Dashboard({ onExpired, onGotoLogs }: { onExpired: () => void; onGotoLogs?: () => void }) {
   const [data, setData] = useState<Overview | null>(null)
   const [loading, setLoading] = useState(true)
   const [extra, setExtra] = useState(5)
@@ -44,6 +44,7 @@ export default function Dashboard({ onExpired }: { onExpired: () => void }) {
       await api.register(extra, threads)
       toast.show(`已启动注册：+${extra} / 并发${threads}`, 'success')
       load()
+      onGotoLogs?.()
     } catch (e: any) {
       toast.show('启动失败：' + (e?.message || e), 'error')
     } finally {
