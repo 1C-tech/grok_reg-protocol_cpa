@@ -3,6 +3,7 @@ __pycache__/
 *.pyo
 *.pyd
 .venv/
+node_modules/
 dist/
 
 # secrets / local runtime
