@@ -1,6 +1,6 @@
 export class AuthError extends Error {}
 
-const BASE = ''
+const BASE = '/mgr'
 
 async function req<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const res = await fetch(BASE + path, {
