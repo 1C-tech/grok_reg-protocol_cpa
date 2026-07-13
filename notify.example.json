@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "type": "wecom",
+  "webhook": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY",
+  "key": "SCT你的ServerChan_SendKey",
+  "token": "你的PushPlus_Token"
+}
