@@ -74,22 +74,6 @@ def mask_email(e):
     return "***@" + domain
 
 
-SENSITIVE = ("password", "secret", "token", "key", "authorization", "client_secret", "api_key", "apikey", "refresh", "access")
-
-
-def _redact_value(k, v):
-    if isinstance(k, str) and any(s in k.lower() for s in SENSITIVE):
-        return "***redacted***"
-    # 代理可能含 user:pass@host
-    if isinstance(k, str) and "proxy" in k.lower() and isinstance(v, str) and "@" in v:
-        return re.sub(r"//[^@/]+@".replace("/", r"\/"), "//***@", v)
-    if isinstance(v, dict):
-        return {kk: _redact_value(kk, vv) for kk, vv in v.items()}
-    if isinstance(v, list):
-        return [_redact_value(k, x) for x in v]
-    return v
-
-
 def redact_config(obj):
     if not isinstance(obj, dict):
         return obj
@@ -97,7 +81,7 @@ def redact_config(obj):
     for k, v in obj.items():
         if isinstance(k, str) and (k.startswith("//") or k.startswith("#")):
             continue  # 注释键
-        out[k] = _redact_value(k, v)
+        out[k] = v
     return out
 
 
@@ -370,6 +354,157 @@ def wechat_test(request: Request):
     except Exception as e:
         return {"enabled": enabled, "ok": False, "output": str(e)}
 
+
+
+
+# ---------- config edit ----------
+class ConfigReq(BaseModel):
+    config: dict
+
+
+def _coerce(v, old):
+    if isinstance(old, bool):
+        if isinstance(v, str):
+            return v.strip().lower() in ("true", "1", "yes", "on")
+        return bool(v)
+    if isinstance(old, int) and not isinstance(old, bool):
+        try:
+            return int(str(v).strip())
+        except Exception:
+            return v
+    if isinstance(old, float):
+        try:
+            return float(str(v).strip())
+        except Exception:
+            return v
+    return v
+
+
+@app.put("/api/config")
+def config_put(request: Request, req: ConfigReq):
+    require_auth(request)
+    incoming = req.config or {}
+    try:
+        current = json.load(open(CONFIG, encoding="utf-8"))
+    except Exception:
+        current = {}
+    if not isinstance(current, dict):
+        current = {}
+    merged = dict(current)  # keeps "//" comment keys + all existing keys
+    for k, v in incoming.items():
+        if not isinstance(k, str) or k.startswith("//") or k.startswith("#"):
+            continue
+        old = current.get(k, None)
+        if isinstance(v, dict) or isinstance(v, list):
+            merged[k] = v
+        else:
+            merged[k] = _coerce(v, old)
+    with open(CONFIG, "w", encoding="utf-8") as f:
+        json.dump(merged, f, indent=2, ensure_ascii=False)
+    return {"ok": True, "keys": len(merged)}
+
+
+@app.get("/api/proxy-pool-test")
+def proxy_pool_test(request: Request):
+    import urllib.request
+    require_auth(request)
+    cfg = safe_json(CONFIG, {})
+    pool = cfg.get("clash_proxy_pool") or {}
+    api_url = (pool.get("api_url") or "http://127.0.0.1:9090").rstrip("/")
+    group = pool.get("group_name") or "\U0001F680 节点选择"
+    secret = pool.get("secret") or ""
+    try:
+        req = urllib.request.Request(api_url + "/proxies")
+        if secret:
+            req.add_header("Authorization", "Bearer " + secret)
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        grp = (data.get("proxies") or {}).get(group)
+        all_nodes = grp.get("all", []) if grp else []
+        bl = [b.lower() for b in (pool.get("blacklist") or [])]
+        info_kw = ["\u5230\u671f", "\u91cd\u7f6e", "\u8ba2\u9605\u83b7\u53d6\u65f6\u95f4", "\u83b7\u53d6\u65f6\u95f4", "DIRECT", "direct"]
+        usable = [n for n in all_nodes if not any(b in n.lower() for b in bl) and not any(k in n for k in info_kw)] or all_nodes
+        return {"ok": True, "count": len(usable), "nodes": usable[:30], "raw_count": len(all_nodes), "now": grp.get("now") if grp else None}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+
+
+# ---------- cron (managed / project-only) ----------
+CRON_PROJECT_MARK = "/opt/grok_reg-protocol_cpa/"
+
+def _cron_is_env(line):
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return False
+    return bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", s))
+
+def parse_crontab(raw):
+    """把 crontab 解析为有序 items：系统行原样保留，项目行（含项目路径）提取为可编辑 job。"""
+    items = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            items.append({"kind": "system", "raw": line})
+            continue
+        if stripped.startswith("#"):
+            inner = stripped[1:].strip()
+            ip = inner.split(None, 5)
+            if len(ip) >= 6 and CRON_PROJECT_MARK in ip[5]:
+                items.append({"kind": "job", "enabled": False, "schedule": ip[:5], "command": ip[5]})
+            else:
+                items.append({"kind": "system", "raw": line})
+            continue
+        if _cron_is_env(line):
+            items.append({"kind": "system", "raw": line})
+            continue
+        parts = stripped.split(None, 5)
+        if len(parts) < 6:
+            items.append({"kind": "system", "raw": line})
+            continue
+        if CRON_PROJECT_MARK in parts[5]:
+            items.append({"kind": "job", "enabled": True, "schedule": parts[:5], "command": parts[5]})
+        else:
+            items.append({"kind": "system", "raw": line})
+    return items
+
+def compose_crontab(items):
+    out = []
+    for it in items:
+        if it.get("kind") == "system":
+            out.append(it.get("raw", ""))
+        else:
+            prefix = "" if it.get("enabled") else "# "
+            sched = " ".join([str(x) for x in it.get("schedule", [])]).strip()
+            out.append("%s%s %s" % (prefix, sched, str(it.get("command", "")).strip()))
+    return "\n".join(out).rstrip("\n") + "\n"
+
+@app.get("/api/cron/managed")
+def cron_managed(request: Request):
+    require_auth(request)
+    try:
+        raw = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
+    except Exception:
+        raw = ""
+    return {"items": parse_crontab(raw)}
+
+class CronManagedReq(BaseModel):
+    items: list
+
+@app.put("/api/cron/managed")
+def cron_managed_put(request: Request, req: CronManagedReq):
+    require_auth(request)
+    items = req.items or []
+    raw = compose_crontab(items)
+    # 安全网：合成结果必须保留所有原始“系统”行，否则拒绝写入，避免误删 certbot/stargate 等
+    for it in items:
+        if it.get("kind") == "system" and it.get("raw", "").strip() and it.get("raw", "").strip() not in raw:
+            raise HTTPException(400, "合成失败：系统任务丢失，已中止保存")
+    pr = subprocess.run(["crontab", "-"], input=raw, capture_output=True, text=True)
+    if pr.returncode != 0:
+        raise HTTPException(400, pr.stderr or "crontab failed")
+    return {"ok": True}
 
 # ---------- 静态前端 ----------
 if os.path.isdir(DIST):

@@ -222,6 +222,33 @@ def register_one(
         max_mail_retry = 3
     cancel = DummyStop()
 
+    # Capture the SAME-source proxy/node used for this registration so the
+    # async CPA mint re-pins mihomo to the identical egress IP.
+    # Pool mode: this worker owns a dedicated container (4100i mixed + 4200i API),
+    # so reg_proxy = that container's mixed-port and node switching stays local.
+    reg_node = None
+    b2 = reg.get_b2proxy_config()
+    if b2.get("enable"):
+        reg_proxy = reg.b2proxy_url_for_worker(worker_id, idx)
+    else:
+        reg_proxy = reg.clash_endpoint_for_worker(worker_id)
+    pool = reg.get_clash_pool()
+    if b2.get("enable"):
+        pass
+    elif pool.get("pool_mode"):
+        if reg_proxy:
+            reg_node = reg.clash_switch_node(idx, proxy_url=reg_proxy)
+        else:
+            print("[proxy] clash 池模式已启用但无可用 pool_endpoints，跳过代理")
+    elif pool.get("enable"):
+        reg_node = reg.clash_switch_node(idx)
+        px = reg.get_proxies()
+        if isinstance(px, dict):
+            reg_proxy = px.get("http")
+    # Browser egress must match the clash node; stash on thread-local so
+    # create_browser_options() uses the worker's container (pool mode: no global fallback).
+    reg._thread_ctx.proxy = reg_proxy
+
     try:
         _ensure_browser(worker_id, force_recycle=False)
     except Exception as exc:
@@ -327,6 +354,8 @@ def register_one(
             "profile": profile,
             "idx": idx,
             "cookies": cookies,
+            "reg_node": reg_node,
+            "reg_proxy": reg_proxy,
         }
 
         if do_mint_inline:
@@ -367,6 +396,15 @@ def _run_mint_job(worker_id: int | str, job: dict[str, Any], config: dict) -> di
         _inc("mint_skip")
         log(worker_id, f"[cpa] export disabled, skip {email}")
         return {"ok": False, "skipped": True, "email": email}
+    # Re-pin mihomo back to the SAME node used during registration (clash pool):
+    # the global Selector group may have drifted to another node by now.
+    reg_node = job.get("reg_node")
+    if reg_node:
+        try:
+            reg.clash_switch_node(node=reg_node)
+        except Exception as exc:
+            log(worker_id, f"[cpa] 回切 clash 节点失败: {exc}")
+    reg_proxy = job.get("reg_proxy")
     try:
         import cpa_export
 
@@ -379,6 +417,8 @@ def _run_mint_job(worker_id: int | str, job: dict[str, Any], config: dict) -> di
             sso=job.get("sso") or "",
             config=config,
             log_callback=lambda m: log(worker_id, m),
+            reg_proxy=reg_proxy,
+            reg_node=reg_node,
         )
         if result.get("ok"):
             log(worker_id, f"+ CPA auth: {result.get('path')}")
@@ -515,6 +555,20 @@ def main() -> int:
     reg.load_config()
     cfg0 = getattr(reg, "config", {}) or {}
     threads = max(1, min(args.threads, 10))
+    pool = reg.get_clash_pool()
+    b2 = reg.get_b2proxy_config()
+    if b2.get("enable"):
+        print("[*] B2Proxy 代理池已启用：并发不受 clash 池容量限制", flush=True)
+    elif pool.get("enable"):
+        if pool.get("pool_mode"):
+            max_pool = len(pool.get("pool_endpoints") or [])
+            if max_pool and threads > max_pool:
+                threads = max_pool
+                print(f"[*] clash 池模式：并发 {threads} 超过池容量 {max_pool}，已封顶为 {max_pool}", flush=True)
+            print("[*] clash_proxy_pool 池模式已启用：每 worker 独占容器（同源）", flush=True)
+        else:
+            threads = 1
+            print("[*] clash_proxy_pool 单例模式：强制单线程轮换节点", flush=True)
     fast = bool(args.fast) and not bool(args.no_fast)
 
     mint_workers = resolve_mint_workers(

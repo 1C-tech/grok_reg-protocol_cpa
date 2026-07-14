@@ -35,3 +35,11 @@ export interface LogLines {
 export interface CronData {
   raw: string
 }
+
+export interface CronItem {
+  kind: 'system' | 'job'
+  raw?: string
+  enabled?: boolean
+  schedule?: string[]
+  command?: string
+}

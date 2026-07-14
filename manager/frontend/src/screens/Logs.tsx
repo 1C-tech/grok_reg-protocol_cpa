@@ -4,54 +4,75 @@ import { LogFile } from '../lib/types'
 import { Card, Spinner, Button, useToast } from '../components/ui'
 import { RefreshCw } from 'lucide-react'
 
-function pickLatest(files: LogFile[]): string {
-  const regs = files.filter((f) => f.name.startsWith('register_') && f.name.endsWith('.log'))
-  if (regs.length) return regs.sort((a, b) => b.name.localeCompare(a.name))[0].name
-  return 'status.log'
+const LS_KEY = 'mgr_logs_prefs'
+
+function loadPrefs() {
+  try {
+    const raw = localStorage.getItem(LS_KEY)
+    if (raw) {
+      const o = JSON.parse(raw)
+      return {
+        file: typeof o.file === 'string' ? o.file : 'status.log',
+        tail: Number.isFinite(o.tail) ? o.tail : 200,
+        auto: !!o.auto,
+        scroll: Number.isFinite(o.scroll) ? o.scroll : 0,
+      }
+    }
+  } catch {}
+  return { file: 'status.log', tail: 200, auto: false, scroll: 0 }
 }
 
 export default function Logs({ onExpired }: { onExpired: () => void }) {
+  const initial = loadPrefs()
   const [files, setFiles] = useState<LogFile[]>([])
-  const [file, setFile] = useState('status.log')
-  const [follow, setFollow] = useState(true) // 跟随最新运行日志
-  const [tail, setTail] = useState(200)
+  const [file, setFile] = useState(initial.file)
+  const [tail, setTail] = useState(initial.tail)
   const [lines, setLines] = useState<string[]>([])
-  const [auto, setAuto] = useState(true)
+  const [auto, setAuto] = useState(initial.auto)
   const [loading, setLoading] = useState(false)
   const toast = useToast()
+  const boxRef = useRef<HTMLDivElement | null>(null)
+  const scrollRef = useRef(initial.scroll)
 
-  const fileRef = useRef(file)
-  useEffect(() => {
-    fileRef.current = file
-  }, [file])
-
-  // 单次刷新：重新拉文件列表（捕捉刚新建的 register_*.log），再取日志
-  const refresh = useCallback(async () => {
-    setLoading(true)
+  const persist = useCallback(() => {
     try {
-      const fs = await api.logfiles()
-      setFiles(fs)
-      const target = follow ? pickLatest(fs) : fileRef.current
-      setFile(target)
-      const r = await api.logs(target, tail)
-      setLines(r.lines)
-    } catch (e: any) {
-      if (e instanceof AuthError) onExpired()
-      else toast.show('读取失败', 'error')
-    } finally {
-      setLoading(false)
-    }
-  }, [follow, tail, onExpired, toast])
+      localStorage.setItem(LS_KEY, JSON.stringify({ file, tail, auto, scroll: scrollRef.current }))
+    } catch {}
+  }, [file, tail, auto])
 
-  useEffect(() => {
-    refresh()
-  }, [refresh])
+  const loadFiles = useCallback(() => {
+    api.logfiles().then(setFiles).catch((e) => { if (e instanceof AuthError) onExpired() })
+  }, [onExpired])
 
+  const loadLogs = useCallback(() => {
+    setLoading(true)
+    api.logs(file, tail).then((r) => setLines(r.lines)).catch((e) => {
+      if (e instanceof AuthError) onExpired(); else toast.show('读取失败', 'error')
+    }).finally(() => setLoading(false))
+  }, [file, tail, onExpired, toast])
+
+  useEffect(() => { loadFiles() }, [loadFiles])
+  useEffect(() => { loadLogs() }, [loadLogs])
   useEffect(() => {
     if (!auto) return
-    const t = setInterval(refresh, 3000)
+    const t = setInterval(loadLogs, 3000)
     return () => clearInterval(t)
-  }, [auto, refresh])
+  }, [auto, loadLogs])
+
+  // restore scroll position after content loads
+  useEffect(() => {
+    if (boxRef.current) boxRef.current.scrollTop = scrollRef.current
+  }, [lines])
+
+  // persist preferences whenever they change
+  useEffect(() => { persist() }, [persist])
+
+  const onScroll = () => {
+    if (boxRef.current) {
+      scrollRef.current = boxRef.current.scrollTop
+      persist()
+    }
+  }
 
   return (
     <Card
@@ -65,14 +86,7 @@ export default function Logs({ onExpired }: { onExpired: () => void }) {
       <div className="row" style={{ marginBottom: 14 }}>
         <div className="field">
           <label>日志文件</label>
-          <select
-            className="input"
-            value={file}
-            onChange={(e) => {
-              setFollow(false)
-              setFile(e.target.value)
-            }}
-          >
+          <select className="input" value={file} onChange={(e) => setFile(e.target.value)}>
             {files.length === 0 && <option value="status.log">status.log</option>}
             {files.map((f) => (
               <option key={f.name} value={f.name}>
@@ -92,15 +106,14 @@ export default function Logs({ onExpired }: { onExpired: () => void }) {
           />
         </div>
         <div className="inline" style={{ alignSelf: 'flex-end' }}>
-          <label className="inline" style={{ fontSize: 13, marginRight: 10 }}>
-            <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} /> 跟随最新
-          </label>
-          <Button variant="secondary" icon={<RefreshCw size={16} />} onClick={refresh} disabled={loading}>
+          <Button variant="secondary" icon={<RefreshCw size={16} />} onClick={loadLogs} disabled={loading}>
             刷新
           </Button>
         </div>
       </div>
-      <div className="log-box">{lines.length ? lines.join('\n') : '（空）'}</div>
+      <div className="log-box" ref={boxRef} onScroll={onScroll}>
+        {lines.length ? lines.join('\n') : '空'}
+      </div>
     </Card>
   )
 }

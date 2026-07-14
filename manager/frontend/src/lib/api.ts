@@ -1,6 +1,6 @@
 export class AuthError extends Error {}
 
-const BASE = '/mgr'
+const BASE = import.meta.env.BASE_URL.replace(/\/$/, '')
 
 async function req<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const res = await fetch(BASE + path, {
@@ -29,6 +29,12 @@ export const api = {
   accounts: () => req<Account[]>('/api/accounts'),
   cpa: () => req<CpaItem[]>('/api/cpa'),
   config: () => req<Record<string, any>>('/api/config'),
+  saveConfig: (cfg: Record<string, any>) =>
+    req('/api/config', { method: 'PUT', body: JSON.stringify({ config: cfg }) }),
+  proxyPoolTest: () =>
+    req<{ ok: boolean; count?: number; nodes?: string[]; now?: string; error?: string }>(
+      '/api/proxy-pool-test',
+    ),
 
   logfiles: () => req<LogFile[]>('/api/logfiles'),
   logs: (file: string, tail = 200) =>
@@ -41,6 +47,11 @@ export const api = {
     req('/api/register', { method: 'POST', body: JSON.stringify({ extra, threads }) }),
   stop: () => req('/api/register/stop', { method: 'POST' }),
   wechatTest: () => req<{ enabled: boolean; ok: boolean; output: string }>('/api/wechat/test'),
+
+  cronManaged: () =>
+    req<{ items: CronItem[] }>('/api/cron/managed'),
+  saveCronManaged: (items: CronItem[]) =>
+    req('/api/cron/managed', { method: 'PUT', body: JSON.stringify({ items }) }),
 }
 
-import type { Overview, Account, CpaItem, LogFile, LogLines } from './types'
+import type { Overview, Account, CpaItem, LogFile, LogLines, CronItem } from './types'

@@ -73,6 +73,8 @@ def export_cpa_xai_for_account(
     sso: str | None = None,
     config: dict | None = None,
     log_callback: Callable[[str], None] | None = None,
+    reg_proxy: str | None = None,
+    reg_node: str | None = None,
 ) -> dict:
     """Mint OIDC + write xai-<email>.json under register cpa_auths (and optional CPA auth-dir)."""
     cfg = config or {}
@@ -100,8 +102,9 @@ def export_cpa_xai_for_account(
     if cpa_dir and not cpa_dir.is_absolute():
         cpa_dir = (_REG_DIR / cpa_dir).resolve()
 
-    # Priority: cpa_proxy > proxy > env. Config must beat shell https_proxy.
-    proxy = (cfg.get("cpa_proxy") or cfg.get("proxy") or "").strip()
+    # Priority: reg_proxy (same-source egress as registration) > cpa_proxy > proxy > env.
+    # reg_proxy is captured at registration time so the mint uses the identical IP.
+    proxy = (reg_proxy or cfg.get("cpa_proxy") or cfg.get("proxy") or "").strip()
     if not proxy:
         proxy = (
             os.environ.get("https_proxy")

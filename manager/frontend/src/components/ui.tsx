@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, ReactNode } from 'react'
 import { Moon, Sun, LogOut, Loader2 } from 'lucide-react'
+import { useTheme } from '../theme'
 
 /* ---------- Spinner ---------- */
 export function Spinner({ large = false }: { large?: boolean }) {
@@ -177,8 +178,6 @@ export function Sidebar({
   )
 }
 
-/* small helper so Sidebar can use theme without prop drilling */
-import { useTheme } from '../theme'
 function useThemeSafe() {
   return useTheme()
 }

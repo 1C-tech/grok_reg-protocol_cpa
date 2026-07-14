@@ -348,7 +348,225 @@ EXTENSION_PATH = os.path.abspath(
 DUCKMAIL_API_BASE = "https://api.duckmail.sbs"
 
 
+def get_clash_pool():
+    cfg = config.get("clash_proxy_pool")
+    if not isinstance(cfg, dict):
+        return {"enable": False}
+    return {
+        "enable": bool(cfg.get("enable", False)),
+        "api_url": (cfg.get("api_url") or "http://127.0.0.1:9090").rstrip("/"),
+        "test_proxy_url": cfg.get("test_proxy_url") or "http://127.0.0.1:7890",
+        "group_name": cfg.get("group_name") or "🚀 节点选择",
+        "secret": cfg.get("secret") or "",
+        "blacklist": cfg.get("blacklist") or [],
+        "pool_mode": bool(cfg.get("pool_mode", False)),
+        "pool_endpoints": [str(e).strip() for e in (cfg.get("pool_endpoints") or []) if str(e).strip()],
+    }
+
+
+def get_b2proxy_config():
+    cfg = config.get("b2proxy")
+    if not isinstance(cfg, dict):
+        return {"enable": False}
+    return {
+        "enable": bool(cfg.get("enable", False)),
+        "gateway_host": (cfg.get("gateway_host") or "us.rrp.bestgo.work").strip(),
+        "gateway_port": int(cfg.get("gateway_port") or 10000),
+        "username": (cfg.get("username") or "").strip(),
+        "password": (cfg.get("password") or "").strip(),
+        "auth_mode": (cfg.get("auth_mode") or "ip").strip().lower(),
+        "sticky_session": bool(cfg.get("sticky_session", False)),
+        "session_template": (cfg.get("session_template") or "{user}-sess-{id}").strip(),
+        "local_forwarder": bool(cfg.get("local_forwarder", False)),
+        "forwarder_base_port": int(cfg.get("forwarder_base_port") or 10991),
+        "forwarder_count": int(cfg.get("forwarder_count") or 1),
+    }
+
+
+def get_proxy_backend():
+    b2 = get_b2proxy_config()
+    if b2.get("enable"):
+        return "b2proxy"
+    pool = get_clash_pool()
+    if pool.get("enable"):
+        return "clash"
+    return "none"
+
+
+def b2proxy_url_for_worker(worker_id, idx):
+    b2 = get_b2proxy_config()
+    # Local-forwarder mode (Chromium-safe): the browser/requests connect to an
+    # unauthenticated local SOCKS5 daemon (b2local.py) which injects the B2Proxy
+    # credentials upstream. Chromium silently drops creds embedded in
+    # --proxy-server, so we must never hand it user:pass.
+    if b2.get("local_forwarder"):
+        base = b2.get("forwarder_base_port") or 10991
+        count = b2.get("forwarder_count") or 1
+        slot = (worker_id * 31 + idx) % count
+        return "socks5://127.0.0.1:{}".format(base + slot)
+    host = b2["gateway_host"]
+    port = b2["gateway_port"]
+    # IP-whitelist mode: no creds embedded (Chromium --proxy-server cannot carry
+    # user:pass). The server egress IP must be whitelisted in the B2Proxy dashboard.
+    if b2.get("auth_mode") == "ip":
+        return "http://{host}:{port}".format(host=host, port=port)
+    user = b2["username"]
+    if b2.get("sticky_session"):
+        sess = "{wid}-{idx}".format(wid=worker_id, idx=idx)
+        user = b2.get("session_template", "{user}-sess-{id}").format(user=user, id=sess)
+    return "socks5://{user}:{pwd}@{host}:{port}".format(user=user, pwd=b2["password"], host=host, port=port)
+
+
+def clash_api_url_for_proxy(proxy_url):
+    """openaicpa 模型：每个容器暴露 mixed-port 4100i 与 external-controller 4200i(port+1000)。
+    将 worker 的 mixed-port 映射到该容器自己的 API，使节点切换不再触碰全局策略组。"""
+    pool = get_clash_pool()
+    if not pool.get("pool_mode") or not proxy_url:
+        return pool["api_url"]
+    try:
+        from urllib.parse import urlparse
+        pp = urlparse(proxy_url)
+        port = pp.port
+        if port and 41000 < port <= 41050:
+            host = pp.hostname or "127.0.0.1"
+            return "http://%s:%d" % (host, port + 1000)
+    except Exception:
+        pass
+    return pool["api_url"]
+
+
+def clash_endpoint_for_worker(worker_id):
+    """返回该 worker 独占的容器 mixed-port（无则回退空串）。"""
+    pool = get_clash_pool()
+    if not pool.get("pool_mode"):
+        return ""
+    eps = pool.get("pool_endpoints") or []
+    if not eps:
+        return ""
+    return eps[(max(1, int(worker_id)) - 1) % len(eps)]
+
+
+def clash_switch_node(account_idx=None, node=None, proxy_url=None):
+    """Switch the clash Selector group to a node.
+
+    - account_idx: pick node by round-robin / modulo (registration time).
+    - node: pin to an explicit node name (same-source re-pin at export time).
+    - proxy_url: when pool_mode, target this worker's container API (port+1000)
+      instead of the global api_url, so concurrent workers never race one group.
+    Returns the node name actually selected, or None on failure / disabled.
+    """
+    pool = get_clash_pool()
+    if not pool.get("enable"):
+        return None
+    api_url = clash_api_url_for_proxy(proxy_url) if (proxy_url and pool.get("pool_mode")) else pool["api_url"]
+    import urllib.request as _ur, urllib.parse as _up, json as _js, re as _re
+    try:
+        def _norm(s):
+            return _re.sub(r"[^a-z0-9一-鿿]", "", (s or "").lower())
+
+        def _get(path):
+            req = _ur.Request(api_url + path)
+            if pool.get("secret"):
+                req.add_header("Authorization", "Bearer " + pool["secret"])
+            with _ur.urlopen(req, timeout=6) as r:
+                return _js.loads(r.read().decode("utf-8"))
+
+        def _put(path, data):
+            req = _ur.Request(api_url + path, data=_js.dumps(data).encode("utf-8"),
+                              headers={"Content-Type": "application/json"}, method="PUT")
+            if pool.get("secret"):
+                req.add_header("Authorization", "Bearer " + pool["secret"])
+            with _ur.urlopen(req, timeout=6) as r:
+                return r.status
+
+        data = _get("/proxies")
+        grp = None
+        for name, info in (data.get("proxies") or {}).items():
+            if info.get("type", "").lower() in ("select", "selector") and _norm(name) == _norm(pool["group_name"]):
+                grp = info
+                break
+        if grp is None:
+            for name, info in (data.get("proxies") or {}).items():
+                if info.get("type", "").lower() in ("select", "selector") and pool["group_name"] in name:
+                    grp = info
+                    break
+        if grp is None:
+            print("[proxy] clash: 未找到策略组 %s，跳过切换" % pool["group_name"])
+            return None
+        all_nodes = grp.get("all") or []
+        bl = [b.lower() for b in (pool.get("blacklist") or [])]
+        info_kw = ["到期", "重置", "订阅获取时间", "获取时间", "DIRECT", "direct"]
+        nodes = [n for n in all_nodes if not any(b in n.lower() for b in bl) and not any(k in n for k in info_kw)] or all_nodes
+        if not nodes:
+            print("[proxy] clash: 无可用节点")
+            return None
+        if node:
+            # explicit re-pin: use the given node if it still exists in the group
+            if node in all_nodes:
+                target = node
+            else:
+                target = nodes[0]
+                print("[proxy] clash: 指定节点 %s 不在组内，回退到 %s" % (node, target))
+        elif account_idx is not None:
+            target = nodes[account_idx % len(nodes)]
+        else:
+            i = getattr(clash_switch_node, "_rr", 0) % len(nodes)
+            clash_switch_node._rr = getattr(clash_switch_node, "_rr", 0) + 1
+            target = nodes[i]
+        _put("/proxies/" + _up.quote(grp["name"]), {"name": target})
+        print("[proxy] clash: switch -> %s" % target)
+        return target
+    except Exception as e:
+        print("[proxy] clash switch failed: %s" % e)
+        return None
+
+
+def clash_get_current_node(proxy_url=None):
+    """Return the node name currently selected in the clash Selector group (or None)."""
+    pool = get_clash_pool()
+    if not pool.get("enable"):
+        return None
+    api_url = clash_api_url_for_proxy(proxy_url) if (proxy_url and pool.get("pool_mode")) else pool["api_url"]
+    import urllib.request as _ur, urllib.parse as _up, json as _js, re as _re
+    try:
+        def _norm(s):
+            return _re.sub(r"[^a-z0-9一-鿿]", "", (s or "").lower())
+
+        def _get(path):
+            req = _ur.Request(api_url + path)
+            if pool.get("secret"):
+                req.add_header("Authorization", "Bearer " + pool["secret"])
+            with _ur.urlopen(req, timeout=6) as r:
+                return _js.loads(r.read().decode("utf-8"))
+
+        data = _get("/proxies")
+        grp = None
+        for name, info in (data.get("proxies") or {}).items():
+            if info.get("type", "").lower() in ("select", "selector") and _norm(name) == _norm(pool["group_name"]):
+                grp = info
+                break
+        if grp is None:
+            for name, info in (data.get("proxies") or {}).items():
+                if info.get("type", "").lower() in ("select", "selector") and pool["group_name"] in name:
+                    grp = info
+                    break
+        if grp is None:
+            return None
+        return grp.get("now")
+    except Exception as e:
+        print("[proxy] clash get current node failed: %s" % e)
+        return None
+
+
 def get_proxies():
+    b2 = get_b2proxy_config()
+    if b2.get("enable"):
+        p = b2proxy_url_for_worker(0, 0)
+        return {"http": p, "https": p}
+    pool = get_clash_pool()
+    if pool.get("enable"):
+        p = pool["test_proxy_url"]
+        return {"http": p, "https": p}
     proxy = config.get("proxy", "")
     if proxy:
         return {"http": proxy, "https": proxy}
@@ -629,7 +847,15 @@ def create_browser_options():
         options.add_extension(EXTENSION_PATH)
     # Apply config.json "proxy" to Chromium. Without this, only HTTP helpers
     # used get_proxies(); the browser itself fell through to system/env proxy.
-    proxy = (config.get("proxy") or "").strip()
+    # Pool mode: use this worker's dedicated container mixed-port (NO global fallback).
+    pool = get_clash_pool()
+    b2 = get_b2proxy_config()
+    if b2.get("enable"):
+        proxy = getattr(_thread_ctx, "proxy", "") or (config.get("proxy") or "")
+    elif pool.get("pool_mode"):
+        proxy = getattr(_thread_ctx, "proxy", "") or ""
+    else:
+        proxy = (pool["test_proxy_url"] if pool.get("enable") else (config.get("proxy") or "")).strip()
     if proxy:
         try:
             from urllib.parse import urlparse
@@ -639,8 +865,13 @@ def create_browser_options():
             if host:
                 port = u.port or (443 if (u.scheme or "http") == "https" else 80)
                 scheme = u.scheme or "http"
-                # Chromium --proxy-server cannot embed user:pass
-                options.set_argument(f"--proxy-server={scheme}://{host}:{port}")
+                # SOCKS5 supports embedded user:pass in --proxy-server; HTTP does not.
+                if scheme in ("socks5", "socks5h") and u.username and u.password:
+                    options.set_argument(
+                        f"--proxy-server={scheme}://{u.username}:{u.password}@{host}:{port}"
+                    )
+                else:
+                    options.set_argument(f"--proxy-server={scheme}://{host}:{port}")
         except Exception as e:
             print(f"  [proxy] set browser proxy failed: {e}")
     return options
@@ -2676,24 +2907,14 @@ def getTurnstileToken(log_callback=None, cancel_callback=None):
     if page is None:
         raise Exception("页面未就绪，无法执行 Turnstile")
 
-    # First, try explicitly calling turnstile.execute() to trigger invisible challenge
     try:
         page.run_js(
-            """
-try {
-  if (window.turnstile && typeof turnstile.execute === 'function') {
-    // Find all rendered turnstile widgets and execute them
-    turnstile.execute();
-  }
-} catch(e) {}
-            """
+            "try { if (window.turnstile && typeof turnstile.reset === 'function') turnstile.reset(); } catch(e) {}"
         )
-        if log_callback:
-            log_callback("[*] Called turnstile.execute() to trigger challenge")
     except Exception:
         pass
 
-    for _ in range(0, 50):
+    for _ in range(0, 20):
         raise_if_cancelled(cancel_callback)
         try:
             token = page.run_js(
@@ -2702,12 +2923,7 @@ try {
   const byInput = String((document.querySelector('input[name="cf-turnstile-response"]') || {}).value || '').trim();
   if (byInput) return byInput;
   if (window.turnstile && typeof turnstile.getResponse === 'function') {
-    var resp = String(turnstile.getResponse() || '').trim();
-    if (resp) return resp;
-  }
-  // Also try calling execute() again if still no token
-  if (window.turnstile && typeof turnstile.execute === 'function') {
-    turnstile.execute();
+    return String(turnstile.getResponse() || '').trim();
   }
   return '';
 } catch(e) { return ''; }
@@ -2718,15 +2934,6 @@ try {
                 if log_callback:
                     log_callback(f"[*] Turnstile 已通过，token长度={len(token)}")
                 return token
-
-            # Also try clicking any visible turnstile elements
-            try:
-                page.run_js("""
-var els = document.querySelectorAll('[class*="turnstile"], [id*="turnstile"], iframe[src*="challenges"]');
-for (var i = 0; i < els.length; i++) { try { els[i].click(); } catch(e) {} }
-""")
-            except Exception:
-                pass
 
             challenge_input = page.ele("@name=cf-turnstile-response")
             if challenge_input:
@@ -3511,8 +3718,13 @@ def login_and_get_sso(email, password, log_callback=None, cancel_callback=None):
     return sso
 
 
-def export_cpa_after_success(email, password, sso, page=None, log_callback=None):
-    """GUI 成功注册后的 CPA xai-*.json 导出 hook。"""
+def export_cpa_after_success(email, password, sso, page=None, log_callback=None,
+                              reg_proxy=None, reg_node=None):
+    """GUI 成功注册后的 CPA xai-*.json 导出 hook。
+
+    reg_proxy / reg_node: the SAME-source egress captured at registration time,
+    so the mint re-pins mihomo to the identical IP the account was created with.
+    """
     log = log_callback or (lambda m: print(m, flush=True))
     if not config.get("cpa_export_enabled", True):
         log("[cpa] export disabled, skip")
@@ -3535,6 +3747,13 @@ def export_cpa_after_success(email, password, sso, page=None, log_callback=None)
     if cookies:
         log(f"[cpa] 已导出 cookie {len(cookies)} 条供 OIDC mint 注入")
 
+    # Re-pin mihomo to the SAME node used during registration (clash pool).
+    if reg_node:
+        try:
+            clash_switch_node(node=reg_node, proxy_url=reg_proxy)
+        except Exception as exc:
+            log(f"[cpa] 回切 clash 节点失败: {exc}")
+
     cpa_cfg = dict(config)
     if _config_bool(config.get("cpa_gui_close_mint_browser", True), default=True):
         # GUI 下优先不残留额外 Chromium：CPA mint 成功后也立即 quit。
@@ -3552,6 +3771,8 @@ def export_cpa_after_success(email, password, sso, page=None, log_callback=None)
                 sso=sso,
                 config=cpa_cfg,
                 log_callback=log,
+                reg_proxy=reg_proxy,
+                reg_node=reg_node,
             )
         except Exception as exc:
             log(f"[cpa] CPA 导出异常: {exc}")
@@ -3978,12 +4199,29 @@ class GrokRegisterGUI:
         self.stop_requested = True
         self.log("[!] 用户停止注册")
 
-    def _run_single_registration(self, idx, total, logf):
+    def _run_single_registration(self, worker_id, idx, total, logf):
         email = ""
         dev_token = ""
         code = ""
         mail_ok = False
         max_mail_retry = 3
+        # Capture the SAME-source proxy/node for this registration so the CPA
+        # mint re-pins mihomo to the identical egress IP used to create the account.
+        # Pool mode: each worker owns a dedicated container (4100i mixed + 4200i API),
+        # so reg_proxy = that container's mixed-port and node switching stays local.
+        reg_node = None
+        reg_proxy = getattr(_thread_ctx, "proxy", "") or ""
+        pool = get_clash_pool()
+        if pool.get("pool_mode"):
+            if reg_proxy:
+                reg_node = clash_switch_node(idx, proxy_url=reg_proxy)
+            else:
+                print("[proxy] clash 池模式已启用但无可用 pool_endpoints，跳过代理")
+        elif pool.get("enable"):
+            reg_node = clash_switch_node(idx)
+            px = get_proxies()
+            if isinstance(px, dict):
+                reg_proxy = px.get("http")
         for mail_try in range(1, max_mail_retry + 1):
             logf(f"[*] 1. 打开注册页 (尝试 {mail_try}/{max_mail_retry})")
             open_signup_page(log_callback=logf, cancel_callback=self.should_stop)
@@ -4058,12 +4296,17 @@ class GrokRegisterGUI:
             sso,
             page=page,
             log_callback=logf,
+            reg_proxy=reg_proxy,
+            reg_node=reg_node,
         )
         result_record["cpa"] = cpa_result
 
     def _worker_loop(self, worker_id, total, task_queue):
         prefix = f"[T{worker_id}]"
         logf = lambda m: self.log(f"{prefix} {m}")
+        # Pool mode: pin this worker to its own container so the browser egress
+        # matches the clash node used for registration (strict same-source).
+        _thread_ctx.proxy = clash_endpoint_for_worker(worker_id)
         try:
             start_browser(log_callback=logf)
             logf("[*] 浏览器已启动")
@@ -4074,7 +4317,7 @@ class GrokRegisterGUI:
                     break
                 logf(f"--- 开始第 {idx}/{total} 个账号 ---")
                 try:
-                    self._run_single_registration(idx, total, logf)
+                    self._run_single_registration(worker_id, idx, total, logf)
                 except RegistrationCancelled:
                     logf("[!] 注册被用户停止")
                     break
@@ -4094,6 +4337,12 @@ class GrokRegisterGUI:
             stop_browser()
 
     def run_registration(self, count, worker_count):
+        pool = get_clash_pool()
+        if pool.get("pool_mode") and pool.get("enable"):
+            max_pool = len(pool.get("pool_endpoints") or [])
+            if max_pool and worker_count > max_pool:
+                self.log(f"[*] 并发线程 {worker_count} 超过 clash 池容量 {max_pool}，已封顶为 {max_pool}（每 worker 独占容器保证同源）")
+                worker_count = max_pool
         task_queue = queue.Queue()
         for i in range(1, count + 1):
             task_queue.put(i)
