@@ -3,14 +3,20 @@
 OIDC package lives at ./cpa_xai (bundled with this project).
 Optional override: config `api_reverse_tools` / env `API_REVERSE_TOOLS`
 points at a directory that *contains* the `cpa_xai` package.
+
+CPA pushing strategies (in order of priority):
+1. API push (cpa_api_push_url + cpa_api_push_token) → POST /v0/management/auth-files
+2. File copy (cpa_copy_to_hotload + cpa_hotload_dir) → legacy fs hotload
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,6 +38,97 @@ def _ensure_cpa_xai_on_path(tools_dir: str | Path | None = None) -> Path:
     if str(tools) not in sys.path:
         sys.path.insert(0, str(tools))
     return tools
+
+
+def _normalize_cpa_auth_files_url(api_url: str) -> str:
+    """Normalize a CPA base URL to the full auth-files management endpoint.
+
+    Accepts:
+      http://host:8317
+      http://host:8317/v0/management
+      http://host:8317/v0/management/auth-files
+    Returns the full /v0/management/auth-files path.
+    """
+    normalized = (api_url or "").strip().rstrip("/")
+    lower = normalized.lower()
+    if not normalized:
+        return ""
+    if lower.endswith("/auth-files"):
+        return normalized
+    if lower.endswith("/v0/management") or lower.endswith("/management"):
+        return f"{normalized}/auth-files"
+    if lower.endswith("/v0"):
+        return f"{normalized}/management/auth-files"
+    return f"{normalized}/v0/management/auth-files"
+
+
+def _api_push_to_cliproxy(
+    token_data: dict,
+    api_url: str,
+    api_token: str,
+    filename: str | None = None,
+    log: Callable[[str], None] = print,
+) -> bool:
+    """Push CPA auth file to CLIProxyAPI via Management API POST /auth-files.
+
+    Tries multipart upload first; falls back to raw JSON upload for
+    servers that reject multipart (404/405/415).
+
+    Reference: openai-cpa project core_engine.upload_to_cpa_integrated()
+    """
+    upload_url = _normalize_cpa_auth_files_url(api_url)
+    if not upload_url:
+        log("[cpa] api push skipped: empty api_url")
+        return False
+
+    fname = filename or f"{token_data.get('email', 'unknown')}.json"
+    file_content = json.dumps(token_data, ensure_ascii=False, indent=2).encode("utf-8")
+
+    try:
+        from curl_cffi import CurlMime
+        from curl_cffi import requests as cffi_requests
+
+        mime = CurlMime()
+        mime.addpart(
+            name="file",
+            data=file_content,
+            filename=fname,
+            content_type="application/json",
+        )
+        resp = cffi_requests.post(
+            upload_url,
+            multipart=mime,
+            headers={"Authorization": f"Bearer {api_token}"},
+            timeout=30,
+            impersonate="chrome",
+        )
+        if resp.status_code in (200, 201):
+            log(f"[cpa] api push OK -> {upload_url} ({fname})")
+            return True
+
+        # Fallback: raw JSON upload for servers that don't support multipart
+        if resp.status_code in (404, 405, 415):
+            raw_url = f"{upload_url}?name={urllib.parse.quote(fname)}"
+            fb = cffi_requests.post(
+                raw_url,
+                data=file_content,
+                headers={
+                    "Authorization": f"Bearer {api_token}",
+                    "Content-Type": "application/json",
+                },
+                timeout=30,
+                impersonate="chrome",
+            )
+            if fb.status_code in (200, 201):
+                log(f"[cpa] api push OK (raw fallback) -> {raw_url}")
+                return True
+            resp = fb
+
+        log(f"[cpa] api push failed: HTTP {resp.status_code} {resp.text[:200]}")
+        return False
+    except Exception as e:
+        log(f"[cpa] api push exception: {e}")
+        return False
 
 
 def export_cookies_from_page(page: Any) -> list[dict]:
@@ -210,7 +307,35 @@ def export_cpa_xai_for_account(
         result["probe_warning"] = result.pop("error", "probe failed")
         log(f"[cpa] probe warning ignored (file already written): {result.get('probe_warning')}")
 
-    if result.get("ok") and result.get("path") and cfg.get("cpa_copy_to_hotload", False) and cpa_dir:
+    # ── CPA push strategy ──────────────────────────────────────────────
+    # Priority: API push > file hotload (legacy)
+    api_push_url = (cfg.get("cpa_api_push_url") or "").strip()
+    api_push_token = (cfg.get("cpa_api_push_token") or "").strip()
+    api_push_enabled = bool(api_push_url and api_push_token)
+
+    if result.get("ok") and result.get("path") and api_push_enabled:
+        # Strategy 1: API push to CLIProxyAPI Management API
+        try:
+            src = Path(result["path"])
+            data = json.loads(src.read_text(encoding="utf-8"))
+            ok = _api_push_to_cliproxy(
+                data,
+                api_url=api_push_url,
+                api_token=api_push_token,
+                filename=src.name,
+                log=log,
+            )
+            result["cpa_api_push"] = "ok" if ok else "failed"
+            if ok:
+                log(f"[cpa] api push succeeded for {src.name}")
+            else:
+                log(f"[cpa] api push failed for {src.name}")
+        except Exception as e:  # noqa: BLE001
+            log(f"[cpa] api push exception: {e}")
+            result["cpa_api_push_error"] = str(e)
+
+    elif result.get("ok") and result.get("path") and cfg.get("cpa_copy_to_hotload", False) and cpa_dir:
+        # Strategy 2: legacy file-copy hotload (fallback)
         try:
             cpa_dir.mkdir(parents=True, exist_ok=True)
             src = Path(result["path"])
