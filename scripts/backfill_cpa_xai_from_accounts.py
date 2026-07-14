@@ -81,6 +81,12 @@ def main() -> int:
         help="Append failures JSONL",
     )
     ap.add_argument(
+        "--protocol-only",
+        action="store_true",
+        default=False,
+        help="Pure protocol mode: never fall back to browser (default: protocol→browser)",
+    )
+    ap.add_argument(
         "--force-standalone",
         action="store_true",
         default=True,
@@ -164,6 +170,7 @@ def main() -> int:
             force_standalone=args.force_standalone,
             sso=acc.sso or None,
             prefer_protocol=True,
+            protocol_only=args.protocol_only,
             log=log,
         )
         results.append(r)
