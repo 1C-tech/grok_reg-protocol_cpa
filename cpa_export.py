@@ -201,7 +201,14 @@ def export_cpa_xai_for_account(
 
     # Priority: reg_proxy (same-source egress as registration) > cpa_proxy > proxy > env.
     # reg_proxy is captured at registration time so the mint uses the identical IP.
-    proxy = (reg_proxy or cfg.get("cpa_proxy") or cfg.get("proxy") or "").strip()
+    # Exception: if reg_proxy is a local SOCKS5 forwarder (b2proxy local_forwarder mode,
+    # socks5://127.0.0.1:<port>), curl_cffi's protocol mint frequently fails with TLS
+    # resets through the forwarder -> HTTP CONVERT chain. Fall through to the HTTP proxy.
+    proxy = (reg_proxy or "").strip()
+    if proxy.startswith("socks5://127.0.0.1"):
+        proxy = (cfg.get("cpa_proxy") or cfg.get("proxy") or "").strip()
+    else:
+        proxy = proxy or (cfg.get("cpa_proxy") or cfg.get("proxy") or "").strip()
     if not proxy:
         proxy = (
             os.environ.get("https_proxy")

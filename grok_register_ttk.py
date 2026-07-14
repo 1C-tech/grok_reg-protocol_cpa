@@ -851,7 +851,12 @@ def create_browser_options():
     pool = get_clash_pool()
     b2 = get_b2proxy_config()
     if b2.get("enable"):
-        proxy = getattr(_thread_ctx, "proxy", "") or (config.get("proxy") or "")
+        proxy = getattr(_thread_ctx, "proxy", "")
+        if not proxy and b2.get("local_forwarder"):
+            base = int(b2.get("forwarder_base_port", 10991))
+            proxy = f"socks5://127.0.0.1:{base}"
+        if not proxy:
+            proxy = config.get("proxy") or ""
     elif pool.get("pool_mode"):
         proxy = getattr(_thread_ctx, "proxy", "") or ""
     else:
